@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
+  config,
   createGeminiHandler,
   createRateLimiter,
   isOriginAllowed,
@@ -448,4 +449,120 @@ test("every response is uncacheable and nosniff", async () => {
     assert.equal(result.headers["x-content-type-options"], "nosniff", input.method);
     assert.equal(result.headers.vary, "Origin", input.method);
   }
+});
+
+test("trims the API key and treats a blank key as not configured", async () => {
+  let received: any;
+  const result = await invoke({ method: "POST", body: validBody }, { env: { GEMINI_API_KEY: "  FAKE_TEST_KEY_123\n" } }, async (input) => {
+    received = input;
+    return { text: "ok" };
+  });
+  assert.equal(result.statusCode, 200);
+  assert.equal(received.apiKey, "FAKE_TEST_KEY_123");
+  for (const key of [undefined, "", "   ", "\n"]) {
+    const blank = await invoke({ method: "POST", body: validBody }, { env: { GEMINI_API_KEY: key } });
+    assert.equal(blank.statusCode, 500);
+    assert.equal((blank.body as any).error.status, "NOT_CONFIGURED");
+  }
+});
+
+test("keeps Google's HTTP status however the SDK reports it", async () => {
+  const google = (code: number, status: string, message = "m") => JSON.stringify({ error: { code, message, status } });
+  const cases: Array<[string, unknown, number, string]> = [
+    ["SDK ApiError", Object.assign(new Error(google(429, "RESOURCE_EXHAUSTED")), { name: "ApiError", status: 429 }), 429, "RESOURCE_EXHAUSTED"],
+    ["numeric string status", Object.assign(new Error("slow down"), { status: "429" }), 429, "UPSTREAM_ERROR"],
+    ["status name plus code", Object.assign(new Error("x"), { status: "RESOURCE_EXHAUSTED", code: 429 }), 429, "RESOURCE_EXHAUSTED"],
+    ["status name only", Object.assign(new Error("x"), { status: "UNAVAILABLE" }), 503, "UNAVAILABLE"],
+    ["code only", Object.assign(new Error("x"), { code: 429 }), 429, "UPSTREAM_ERROR"],
+    ["error.error object", { error: { code: 503, message: "busy", status: "UNAVAILABLE" } }, 503, "UNAVAILABLE"],
+    ["JSON message only", new Error(google(429, "RESOURCE_EXHAUSTED")), 429, "RESOURCE_EXHAUSTED"],
+    ["JSON message with string code", new Error('{"error":{"code":"503","message":"m"}}'), 503, "UPSTREAM_ERROR"],
+    ["JSON status name only", new Error('{"error":{"message":"m","status":"PERMISSION_DENIED"}}'), 403, "PERMISSION_DENIED"],
+    ["invalid key", Object.assign(new Error(google(400, "INVALID_ARGUMENT", "API key not valid. Please pass a valid API key.")), { status: 400 }), 400, "INVALID_ARGUMENT"],
+    ["server error", Object.assign(new Error(google(500, "INTERNAL")), { status: 500 }), 500, "INTERNAL"],
+    ["aborted request", Object.assign(new Error("This operation was aborted"), { name: "AbortError", code: 20 }), 504, "DEADLINE_EXCEEDED"],
+    ["timeout", Object.assign(new Error("timed out"), { name: "TimeoutError", code: 23 }), 504, "DEADLINE_EXCEEDED"],
+    ["network failure", new TypeError("fetch failed"), 502, "UPSTREAM_ERROR"],
+    ["success status is not an error status", Object.assign(new Error("odd"), { status: 200 }), 502, "UPSTREAM_ERROR"],
+    ["status above 599", Object.assign(new Error("odd"), { status: 600 }), 502, "UPSTREAM_ERROR"],
+    ["thrown string", "boom", 502, "UPSTREAM_ERROR"],
+    ["thrown null", null, 502, "UPSTREAM_ERROR"],
+  ];
+  for (const [label, error, status, statusName] of cases) {
+    const result = await invoke({ method: "POST", body: validBody }, { env: { GEMINI_API_KEY: "FAKE_TEST_KEY_123" }, logStatus: () => {} }, async () => {
+      throw error;
+    });
+    assert.equal(result.statusCode, status, label);
+    assert.equal((result.body as any).error.code, status, `${label}: body code matches the HTTP status`);
+    assert.equal((result.body as any).error.status, statusName, label);
+  }
+});
+
+test("redacts the API key (and any AIza key) from forwarded error text", async () => {
+  const leaks = [
+    "bad FAKE_TEST_KEY_123 and FAKE_TEST_KEY_123",
+    "other key AIzaSyFAKE_TEST_ONLY_12345 in text",
+  ];
+  for (const leak of leaks) {
+    for (const error of [
+      Object.assign(new Error(JSON.stringify({ error: { code: 400, message: leak, status: "INVALID_ARGUMENT" } })), { status: 400 }),
+      Object.assign(new Error(leak), { status: 400 }),
+      { error: { code: 400, message: leak } },
+    ]) {
+      const result = await invoke({ method: "POST", body: validBody }, { env: { GEMINI_API_KEY: "FAKE_TEST_KEY_123" }, logStatus: () => {} }, async () => {
+        throw error;
+      });
+      const text = JSON.stringify(result.body);
+      assert.equal(text.includes("FAKE_TEST_KEY_123"), false, text);
+      assert.equal(text.includes("AIzaSy"), false, text);
+      assert.match(text, /\[redacted\]/);
+    }
+  }
+});
+
+test("answers 504 and aborts the upstream call when it outlives the timeout", async () => {
+  let aborted = false;
+  const result = await invoke({ method: "POST", body: validBody }, { env: { GEMINI_API_KEY: "FAKE_TEST_KEY_123" }, timeoutMs: 20, logStatus: () => {} }, (input) =>
+    new Promise((_, reject) => {
+      input.signal.addEventListener("abort", () => {
+        aborted = true;
+        reject(Object.assign(new Error("This operation was aborted"), { name: "AbortError" }));
+      });
+    }),
+  );
+  assert.equal(result.statusCode, 504);
+  assert.equal((result.body as any).error.status, "DEADLINE_EXCEEDED");
+  assert.equal(aborted, true);
+
+  const ignored = await invoke({ method: "POST", body: validBody }, { env: { GEMINI_API_KEY: "FAKE_TEST_KEY_123" }, timeoutMs: 20, logStatus: () => {} }, () => new Promise(() => {}));
+  assert.equal(ignored.statusCode, 504, "a generator that ignores the abort signal cannot hold the request open");
+});
+
+test("declares a function duration that every Vercel plan accepts", () => {
+  assert.ok(config.maxDuration > 0 && config.maxDuration <= 60);
+});
+
+test("maps partial upstream responses to the documented shape", async () => {
+  const run = async (upstream: unknown) => (await invoke({ method: "POST", body: validBody }, undefined, async () => upstream)).body;
+  assert.deepEqual(await run({ text: undefined, functionCalls: [{ name: "addExam", args: {} }], candidates: [{ content: { parts: [{ functionCall: { name: "addExam" } }] } }] }), {
+    text: null,
+    functionCalls: [{ name: "addExam", args: {} }],
+    audioBase64: null,
+  });
+  assert.deepEqual(await run({ candidates: [{ finishReason: "SAFETY" }] }), { text: null, functionCalls: null, audioBase64: null });
+  assert.deepEqual(await run({}), { text: null, functionCalls: null, audioBase64: null });
+  assert.deepEqual(await run(undefined), { text: null, functionCalls: null, audioBase64: null });
+  assert.deepEqual(await run({ text: "", candidates: [] }), { text: "", functionCalls: null, audioBase64: null });
+  assert.equal(
+    ((await run({ candidates: [{ content: { parts: [{ text: "thinking" }, { inlineData: { mimeType: "audio/L16", data: "QQ==" } }] } }] })) as any).audioBase64,
+    "QQ==",
+    "audio is found in any part, not only the first",
+  );
+  assert.equal(((await run({ candidates: [{ content: { parts: [{ inlineData: { data: 42 } }] } }] })) as any).audioBase64, null);
+  const broken = await invoke({ method: "POST", body: validBody }, { env: { GEMINI_API_KEY: "FAKE_TEST_KEY_123" }, logStatus: () => {} }, async () => ({
+    get text(): string {
+      throw new Error("getter exploded");
+    },
+  }));
+  assert.equal(broken.statusCode, 502);
 });

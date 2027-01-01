@@ -2,6 +2,10 @@ import { isIP } from "node:net";
 import { GoogleGenAI } from "@google/genai";
 
 const MAX_BODY_BYTES = 4 * 1024 * 1024;
+const UPSTREAM_TIMEOUT_MS = 55_000;
+
+// Vercel reads this to cap the function duration (valid on every plan); it must stay above UPSTREAM_TIMEOUT_MS.
+export const config = { maxDuration: 60 };
 const MAX_CONTENT_BYTES = 3 * 1024 * 1024;
 const MAX_CONFIG_BYTES = 64 * 1024;
 const ALLOWED_MODELS = new Set(["gemini-2.5-flash", "gemini-2.5-flash-tts"]);
@@ -36,6 +40,7 @@ interface GenerateInput {
   model: string;
   contents: Array<Record<string, unknown>>;
   config: Record<string, unknown>;
+  signal: AbortSignal;
 }
 
 type Generate = (input: GenerateInput) => Promise<any>;
@@ -299,38 +304,105 @@ function requestIp(request: ProxyRequest): string {
   return "unknown";
 }
 
-function statusFromError(error: any): number {
-  const status = Number(error?.status ?? error?.error?.code ?? error?.code);
-  return Number.isInteger(status) && status >= 400 && status <= 599 ? status : 502;
-}
+// google.rpc.Code names that Google APIs return in error.status.
+const GRPC_HTTP_STATUS: Record<string, number> = {
+  INVALID_ARGUMENT: 400,
+  FAILED_PRECONDITION: 400,
+  OUT_OF_RANGE: 400,
+  UNAUTHENTICATED: 401,
+  PERMISSION_DENIED: 403,
+  NOT_FOUND: 404,
+  RESOURCE_EXHAUSTED: 429,
+  INTERNAL: 500,
+  UNIMPLEMENTED: 501,
+  UNAVAILABLE: 503,
+  DEADLINE_EXCEEDED: 504,
+};
 
-function upstreamError(error: any, apiKey: string, status: number) {
-  let candidate = error?.error?.message || error?.message || "The AI service could not complete the request.";
-  let statusName = error?.error?.status || error?.statusText || "UPSTREAM_ERROR";
-  let suppliedCode = Number(error?.error?.code);
-  if (typeof candidate === "string") {
+const asHttpStatus = (value: unknown): number | undefined => {
+  const status = typeof value === "string" && /^\d{3}$/.test(value.trim()) ? Number(value) : value;
+  return typeof status === "number" && Number.isInteger(status) && status >= 400 && status <= 599 ? status : undefined;
+};
+
+// The SDK throws ApiError whose message is Google's JSON error body; other paths expose error.error directly.
+function embeddedError(error: any): Record<string, any> | undefined {
+  for (const candidate of [error?.message, error?.error?.message]) {
+    if (typeof candidate !== "string") continue;
     try {
       const parsed = JSON.parse(candidate);
-      if (isRecord(parsed?.error)) {
-        candidate = parsed.error.message || candidate;
-        statusName = parsed.error.status || statusName;
-        suppliedCode = Number(parsed.error.code ?? suppliedCode);
-      }
+      if (isRecord(parsed?.error)) return parsed.error;
     } catch {
+      // Not JSON.
     }
   }
-  const message = String(candidate).split(apiKey).join("[redacted]").slice(0, 2000);
-  statusName = String(statusName).split(apiKey).join("[redacted]");
+  return undefined;
+}
+
+const redact = (text: string, apiKey: string) => text.split(apiKey).join("[redacted]").replace(/AIza[0-9A-Za-z_-]{20,}/g, "[redacted]");
+
+// Keeps Google's real HTTP status (429 stays 429) and never lets the key reach the client.
+function describeUpstreamError(error: any, apiKey: string) {
+  const embedded = embeddedError(error);
+  const statusName = [error?.status, error?.error?.status, embedded?.status].find(
+    (value): value is string => typeof value === "string" && /^[A-Z][A-Z_]+$/.test(value),
+  );
+  const timedOut = error?.name === "TimeoutError" || error?.name === "AbortError";
+  const status =
+    asHttpStatus(error?.status) ??
+    asHttpStatus(error?.code) ??
+    asHttpStatus(error?.error?.code) ??
+    asHttpStatus(embedded?.code) ??
+    (statusName ? GRPC_HTTP_STATUS[statusName] : undefined) ??
+    (timedOut ? 504 : 502);
+  const rawMessage = embedded?.message ?? error?.error?.message ?? error?.message;
+  const message = timedOut
+    ? "The AI service took too long to respond."
+    : typeof rawMessage === "string" && rawMessage
+      ? rawMessage
+      : "The AI service could not complete the request.";
   return {
-    code: Number.isInteger(suppliedCode) ? suppliedCode : status,
-    status: statusName,
-    message,
+    status,
+    body: {
+      code: status,
+      status: redact(statusName ?? (status === 504 ? "DEADLINE_EXCEEDED" : "UPSTREAM_ERROR"), apiKey),
+      message: redact(message, apiKey).slice(0, 2000),
+    },
+  };
+}
+
+function toClientResponse(result: any) {
+  const audio = result?.candidates?.[0]?.content?.parts?.find?.((part: any) => typeof part?.inlineData?.data === "string");
+  return {
+    text: typeof result?.text === "string" ? result.text : null,
+    functionCalls: Array.isArray(result?.functionCalls) ? result.functionCalls : null,
+    audioBase64: audio?.inlineData.data ?? null,
   };
 }
 
 async function generateWithGoogleGenAI(input: GenerateInput) {
   const ai = new GoogleGenAI({ apiKey: input.apiKey });
-  return ai.models.generateContent({ model: input.model, contents: input.contents as any, config: input.config as any });
+  return ai.models.generateContent({
+    model: input.model,
+    contents: input.contents as any,
+    config: { ...input.config, abortSignal: input.signal } as any,
+  });
+}
+
+// Answers with a JSON 504 (with CORS headers) instead of letting the platform kill the function.
+async function generateWithTimeout(generate: Generate, input: Omit<GenerateInput, "signal">, timeoutMs: number) {
+  const controller = new AbortController();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => {
+      controller.abort();
+      reject(Object.assign(new Error("The AI service took too long to respond."), { name: "TimeoutError" }));
+    }, timeoutMs);
+  });
+  try {
+    return await Promise.race([generate({ ...input, signal: controller.signal }), timeout]);
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 export function createGeminiHandler(
@@ -339,10 +411,12 @@ export function createGeminiHandler(
     env?: Record<string, string | undefined>;
     rateLimit?: (key: string) => { allowed: boolean; retryAfter: number };
     logStatus?: (status: number) => void;
+    timeoutMs?: number;
   } = {},
 ) {
   const env = dependencies.env || process.env;
   const rateLimit = dependencies.rateLimit || createRateLimiter();
+  const timeoutMs = dependencies.timeoutMs ?? UPSTREAM_TIMEOUT_MS;
   const logStatus = dependencies.logStatus || ((status: number) => console.warn("Gemini upstream status", status));
 
   return async (request: ProxyRequest, response: ProxyResponse) => {
@@ -398,23 +472,19 @@ export function createGeminiHandler(
       return response.status(400).json({ error: { code: 400, status: "INVALID_CONTENTS", message: "Request contents are invalid or too large." } });
     }
 
-    const apiKey = env.GEMINI_API_KEY;
+    // A key pasted with stray whitespace would break the x-goog-api-key header and defeat redaction.
+    const apiKey = env.GEMINI_API_KEY?.trim();
     if (!apiKey) {
       return response.status(500).json({ error: { code: 500, status: "NOT_CONFIGURED", message: "AI is not configured on the server." } });
     }
 
     try {
-      const result = await generate({ apiKey, model, contents, config: sanitizeConfig(parsed.value.config) });
-      const responseParts = result.candidates?.[0]?.content?.parts;
-      return response.status(200).json({
-        text: result.text ?? null,
-        functionCalls: result.functionCalls ?? null,
-        audioBase64: responseParts?.[0]?.inlineData?.data ?? null,
-      });
+      const result = await generateWithTimeout(generate, { apiKey, model, contents, config: sanitizeConfig(parsed.value.config) }, timeoutMs);
+      return response.status(200).json(toClientResponse(result));
     } catch (error) {
-      const status = statusFromError(error);
+      const { status, body } = describeUpstreamError(error, apiKey);
       logStatus(status);
-      return response.status(status).json({ error: upstreamError(error, apiKey, status) });
+      return response.status(status).json({ error: body });
     }
   };
 }
