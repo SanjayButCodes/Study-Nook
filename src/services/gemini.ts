@@ -1,4 +1,4 @@
-import type { FunctionDeclaration, Type as GenaiType } from "@google/genai";
+import type { FunctionCall, FunctionDeclaration, Type as GenaiType } from "@google/genai";
 
 const Type = {
   ARRAY: "ARRAY" as unknown as GenaiType,
@@ -10,9 +10,19 @@ const Type = {
 const Modality = { AUDIO: "AUDIO" } as const;
 const FunctionCallingConfigMode = { AUTO: "AUTO" } as const;
 
-const API_BASE = (import.meta.env.VITE_API_BASE_URL ?? '').replace(/\/$/, '');
+export const normalizeApiBase = (value: unknown): string =>
+  typeof value === 'string' ? value.trim().replace(/\/+$/, '') : '';
 
-async function requestGemini(body: Record<string, unknown>) {
+// Relative on the web; the Capacitor WebView has no /api of its own, so Android builds set VITE_API_BASE_URL.
+const API_BASE = normalizeApiBase(import.meta.env?.VITE_API_BASE_URL);
+
+interface GeminiProxyResponse {
+  text: string | null;
+  functionCalls: FunctionCall[] | null;
+  audioBase64: string | null;
+}
+
+async function requestGemini(body: Record<string, unknown>): Promise<GeminiProxyResponse> {
   const response = await fetch(`${API_BASE}/api/gemini`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -30,6 +40,10 @@ async function requestGemini(body: Record<string, unknown>) {
       },
     });
     throw error;
+  }
+  // A host without the function can answer /api/gemini with 200 and its index.html; that is not an empty reply.
+  if (typeof payload !== 'object' || payload === null || Array.isArray(payload)) {
+    throw new Error('Gemini proxy returned an unexpected response');
   }
   return payload;
 }
@@ -183,9 +197,10 @@ Current Tracker Context: ${JSON.stringify(context || "No context provided")}`;
       },
     });
     
+    // The proxy sends null where the SDK used undefined; keep the shape callers saw before.
     return {
-      text: response.text,
-      functionCalls: response.functionCalls
+      text: response.text ?? undefined,
+      functionCalls: response.functionCalls ?? undefined
     };
   } catch (error: any) {
     const isQuotaError = 
@@ -200,7 +215,16 @@ Current Tracker Context: ${JSON.stringify(context || "No context provided")}`;
       return { text: "I'm currently receiving too many requests (API Quota Exceeded). Please wait a minute and try again! 🌿" };
     }
     
-    console.error("Gemini API Error:", error?.status);
+    if (error?.error?.status === "NOT_CONFIGURED") {
+      console.error("Gemini API Error: GEMINI_API_KEY is not set on the server");
+      return { text: "System error: API Key is missing from the environment." };
+    }
+    if (error?.status === 413) {
+      console.error("Gemini API Error: request too large");
+      return { text: "That image is too large to send. Please try a smaller one." };
+    }
+
+    console.error("Gemini API Error:", error?.status, error?.error?.status);
     return { text: "Failed to reach AI tutor. Please try again later." };
   }
 }
