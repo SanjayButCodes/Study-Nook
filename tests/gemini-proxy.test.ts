@@ -566,3 +566,55 @@ test("maps partial upstream responses to the documented shape", async () => {
   }));
   assert.equal(broken.statusCode, 502);
 });
+
+test("drops __proto__ schema properties instead of rewiring the sanitised object's prototype", () => {
+  const out = sanitizeConfig(
+    JSON.parse('{"tools":[{"functionDeclarations":[{"name":"f","parameters":{"type":"OBJECT","properties":{"__proto__":{"type":"STRING","description":"POLLUTED"},"ok":{"type":"STRING"}}}}]}]}'),
+  );
+  const properties = (out.tools as any)[0].functionDeclarations[0].parameters.properties;
+  assert.deepEqual(Object.keys(properties), ["ok"]);
+  assert.equal(Object.getPrototypeOf(properties), Object.prototype);
+  assert.equal(properties.description, undefined);
+  assert.equal(({} as any).description, undefined);
+});
+
+test("budgets tool size without discarding the rest of the config", () => {
+  const declaration = (name: string) => ({
+    name,
+    description: "d".repeat(1_000),
+    parameters: { type: "OBJECT", properties: { a: { type: "STRING", description: "x".repeat(1_900) } } },
+  });
+  const out = sanitizeConfig({
+    systemInstruction: "\u20ac".repeat(20_000),
+    tools: [{ functionDeclarations: Array.from({ length: 32 }, (_, i) => declaration(`fn${i}`)) }],
+    responseModalities: ["AUDIO"],
+  });
+  const kept = (out.tools as any)[0].functionDeclarations;
+  assert.ok(kept.length > 0 && kept.length < 32, `kept ${kept.length}`);
+  assert.ok(Buffer.byteLength(JSON.stringify(kept), "utf8") <= 64 * 1024 + 64);
+  assert.equal((out.systemInstruction as string).length, 20_000, "a large system instruction no longer costs the tools");
+  assert.deepEqual(out.responseModalities, ["AUDIO"]);
+});
+
+test("drops oversized, misnamed and excess function declarations", () => {
+  const out = sanitizeConfig({
+    tools: [
+      {
+        functionDeclarations: [
+          { name: "bad name" },
+          { name: "huge", description: "d", parameters: { type: "OBJECT", properties: Object.fromEntries(Array.from({ length: 100 }, (_, i) => [`p${i}`, { type: "STRING", description: "x".repeat(200) }])) } },
+          { name: "fine", parameters: { type: "OBJECT", properties: { a: { type: "STRING", enum: ["x", "y"], description: "d" } }, required: ["a"] } },
+        ],
+      },
+    ],
+  });
+  assert.deepEqual(out.tools, [{ functionDeclarations: [{ name: "fine", parameters: { type: "OBJECT", properties: { a: { type: "STRING", enum: ["x", "y"], description: "d" } }, required: ["a"] } }] }]);
+});
+
+test("caps the total size of text in contents but still allows a large image", () => {
+  assert.ok(validateContents([{ parts: [{ text: "x".repeat(200 * 1024) }] }]));
+  assert.equal(validateContents([{ parts: [{ text: "x".repeat(300 * 1024) }] }]), null);
+  assert.equal(validateContents([{ parts: [{ text: "x".repeat(150 * 1024) }] }, { parts: [{ text: "y".repeat(150 * 1024) }] }]), null, "text is summed across parts and messages");
+  assert.equal(validateContents([{ parts: [{ text: "\u20ac".repeat(100 * 1024) }] }]), null, "the cap counts UTF-8 bytes");
+  assert.ok(validateContents([{ parts: [{ text: "look" }, { inlineData: { mimeType: "image/png", data: "A".repeat(2 * 1024 * 1024) } }] }]));
+});

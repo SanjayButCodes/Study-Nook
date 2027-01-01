@@ -2,12 +2,10 @@ import { isIP } from "node:net";
 import { GoogleGenAI } from "@google/genai";
 
 const MAX_BODY_BYTES = 4 * 1024 * 1024;
-const UPSTREAM_TIMEOUT_MS = 55_000;
-
-// Vercel reads this to cap the function duration (valid on every plan); it must stay above UPSTREAM_TIMEOUT_MS.
-export const config = { maxDuration: 60 };
 const MAX_CONTENT_BYTES = 3 * 1024 * 1024;
-const MAX_CONFIG_BYTES = 64 * 1024;
+const MAX_TEXT_BYTES = 256 * 1024;
+const MAX_TOOLS_BYTES = 64 * 1024;
+const UPSTREAM_TIMEOUT_MS = 55_000;
 const ALLOWED_MODELS = new Set(["gemini-2.5-flash", "gemini-2.5-flash-tts"]);
 const FIXED_ORIGINS = new Set([
   "https://study-nook-eight.vercel.app",
@@ -17,6 +15,9 @@ const FIXED_ORIGINS = new Set([
   "http://localhost",
   "capacitor://localhost",
 ]);
+
+// Vercel reads this to cap the function duration (valid on every plan); it must stay above UPSTREAM_TIMEOUT_MS.
+export const config = { maxDuration: 60 };
 
 type HeaderValue = string | string[] | undefined;
 
@@ -110,6 +111,8 @@ function sanitizeSchema(value: unknown, depth = 0): Record<string, unknown> | un
   if (isRecord(value.properties)) {
     const properties: Record<string, unknown> = {};
     for (const [name, schema] of Object.entries(value.properties).slice(0, 100)) {
+      // Assigning properties.__proto__ would swap the prototype of the sanitised object.
+      if (name === "__proto__") continue;
       const sanitized = sanitizeSchema(schema, depth + 1);
       if (sanitized) properties[name.slice(0, 128)] = sanitized;
     }
@@ -138,6 +141,7 @@ export function sanitizeConfig(value: unknown): Record<string, unknown> {
   if (Array.isArray(value.tools)) {
     const tools: Array<{ functionDeclarations: Array<Record<string, unknown>> }> = [];
     let declarationCount = 0;
+    let toolBytes = 0;
     for (const tool of value.tools.slice(0, 8)) {
       if (!isRecord(tool) || !Array.isArray(tool.functionDeclarations)) continue;
       const functionDeclarations: Array<Record<string, unknown>> = [];
@@ -150,7 +154,9 @@ export function sanitizeConfig(value: unknown): Record<string, unknown> {
           const parameters = sanitizeSchema(declaration.parameters);
           if (parameters) sanitized.parameters = parameters;
         }
-        if (Buffer.byteLength(JSON.stringify(sanitized), "utf8") > 8_192) continue;
+        const size = Buffer.byteLength(JSON.stringify(sanitized), "utf8");
+        if (size > 8_192 || toolBytes + size > MAX_TOOLS_BYTES) continue;
+        toolBytes += size;
         functionDeclarations.push(sanitized);
         declarationCount++;
       }
@@ -176,15 +182,13 @@ export function sanitizeConfig(value: unknown): Record<string, unknown> {
     output.speechConfig = { voiceConfig: { prebuiltVoiceConfig: { voiceName } } };
   }
 
-  if (Buffer.byteLength(JSON.stringify(output), "utf8") > MAX_CONFIG_BYTES) {
-    delete output.tools;
-  }
   return output;
 }
 
 export function validateContents(value: unknown): Array<Record<string, unknown>> | null {
   if (!Array.isArray(value) || value.length === 0 || value.length > 60) return null;
   const contents: Array<Record<string, unknown>> = [];
+  let textBytes = 0;
 
   for (const item of value) {
     if (!isRecord(item)) return null;
@@ -194,6 +198,9 @@ export function validateContents(value: unknown): Array<Record<string, unknown>>
     for (const part of item.parts) {
       if (!isRecord(part)) return null;
       if (typeof part.text === "string") {
+        // Tokens are what cost money, and only images legitimately need megabytes.
+        textBytes += Buffer.byteLength(part.text, "utf8");
+        if (textBytes > MAX_TEXT_BYTES) return null;
         parts.push({ text: part.text });
       } else if (isRecord(part.inlineData)) {
         const { mimeType, data } = part.inlineData;
