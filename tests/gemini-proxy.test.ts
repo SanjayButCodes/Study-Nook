@@ -170,3 +170,92 @@ test("maps generated text, function calls, and audio", async () => {
   });
   assert.equal((received as any).apiKey, "FAKE_TEST_KEY_123");
 });
+
+test("rate limiter sweeps expired keys and bounds how many keys it tracks", () => {
+  let now = 0;
+  const limiter = createRateLimiter(1, 1_000, () => now, 3);
+  for (const key of ["a", "b", "c"]) assert.equal(limiter(key).allowed, true);
+  assert.equal(limiter.size, 3);
+  assert.equal(limiter("d").allowed, true);
+  assert.equal(limiter.size, 3, "the least recently active key is forgotten");
+  assert.equal(limiter("c").allowed, false, "live keys are still limited");
+  assert.equal(limiter("a").allowed, true, "the forgotten key starts a fresh window");
+  now += 1_001;
+  assert.equal(limiter("e").allowed, true);
+  assert.equal(limiter.size, 1, "expired keys are swept");
+});
+
+test("rate limiter reports how long until the oldest request leaves the window", () => {
+  let now = 0;
+  const limiter = createRateLimiter(2, 60_000, () => now);
+  limiter("k");
+  now += 20_000;
+  limiter("k");
+  now += 10_000;
+  assert.deepEqual(limiter("k"), { allowed: false, retryAfter: 30 });
+  now += 30_000;
+  assert.equal(limiter("k").allowed, true);
+});
+
+test("keys the rate limit on the platform client IP, not on a client-supplied x-forwarded-for hop", async () => {
+  const keys: string[] = [];
+  const options = {
+    env: { GEMINI_API_KEY: "FAKE_TEST_KEY_123" },
+    rateLimit: (key: string) => {
+      keys.push(key);
+      return { allowed: true, retryAfter: 0 };
+    },
+  };
+  const post = (headers: Record<string, string>, socket?: { remoteAddress?: string }) =>
+    invoke({ method: "POST", headers, socket, body: validBody }, options);
+
+  await post({ "x-forwarded-for": "6.6.6.6, 203.0.113.7" });
+  await post({ "x-vercel-forwarded-for": "198.51.100.4", "x-real-ip": "198.51.100.5", "x-forwarded-for": "6.6.6.6" });
+  await post({ "x-real-ip": "198.51.100.5", "x-forwarded-for": "6.6.6.6" });
+  await post({ "x-forwarded-for": "not-an-ip, also-not-an-ip" }, { remoteAddress: "192.0.2.1" });
+  await post({ "x-vercel-forwarded-for": "x".repeat(8_000) });
+  assert.deepEqual(keys, ["203.0.113.7", "198.51.100.4", "198.51.100.5", "192.0.2.1", "unknown"]);
+});
+
+test("rate-limits IPv6 clients per /64 and unwraps IPv4-mapped addresses", async () => {
+  const keys: string[] = [];
+  const options = {
+    env: { GEMINI_API_KEY: "FAKE_TEST_KEY_123" },
+    rateLimit: (key: string) => {
+      keys.push(key);
+      return { allowed: true, retryAfter: 0 };
+    },
+  };
+  for (const ip of [
+    "2001:db8:abcd:12::1",
+    "2001:0DB8:abcd:0012:ffff:ffff:ffff:ffff",
+    "2001:db8:abcd:13::1",
+    "2001:db8::",
+    "::1",
+    "fe80::1%en0",
+    "::ffff:203.0.113.9",
+  ]) {
+    await invoke({ method: "POST", headers: { "x-vercel-forwarded-for": ip }, body: validBody }, options);
+  }
+  assert.deepEqual(keys, [
+    "2001:db8:abcd:12",
+    "2001:db8:abcd:12",
+    "2001:db8:abcd:13",
+    "2001:db8:0:0",
+    "0:0:0:0",
+    "fe80:0:0:0",
+    "203.0.113.9",
+  ]);
+});
+
+test("rate-limits before parsing so invalid requests are not free", async () => {
+  const options = {
+    env: { GEMINI_API_KEY: "FAKE_TEST_KEY_123" },
+    rateLimit: createRateLimiter(1, 60_000, () => 0),
+  };
+  const headers = { "x-vercel-forwarded-for": "203.0.113.1" };
+  assert.equal((await invoke({ method: "POST", headers, body: {} }, options)).statusCode, 400);
+  const second = await invoke({ method: "POST", headers, body: validBody }, options);
+  assert.equal(second.statusCode, 429);
+  assert.equal(second.headers["retry-after"], "60");
+});

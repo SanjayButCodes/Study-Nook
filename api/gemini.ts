@@ -1,3 +1,4 @@
+import { isIP } from "node:net";
 import { GoogleGenAI } from "@google/genai";
 
 const MAX_BODY_BYTES = 4 * 1024 * 1024;
@@ -51,20 +52,29 @@ export function isOriginAllowed(origin: string | undefined, env: Record<string, 
   return FIXED_ORIGINS.has(origin) || configuredOrigins.includes(origin);
 }
 
-export function createRateLimiter(limit = 20, windowMs = 60_000, now = () => Date.now()) {
+export function createRateLimiter(limit = 20, windowMs = 60_000, now = () => Date.now(), maxKeys = 10_000) {
+  // Keys are re-inserted on every allowed request, so Map order is the order of each key's newest
+  // timestamp and expired keys are always at the front.
   const requests = new Map<string, number[]>();
 
-  return (key: string): { allowed: boolean; retryAfter: number } => {
+  const check = (key: string): { allowed: boolean; retryAfter: number } => {
     const currentTime = now();
+    for (const [oldKey, timestamps] of requests) {
+      if (currentTime - timestamps[timestamps.length - 1] < windowMs) break;
+      requests.delete(oldKey);
+    }
     const active = (requests.get(key) || []).filter((timestamp) => currentTime - timestamp < windowMs);
     if (active.length >= limit) {
-      requests.set(key, active);
       return { allowed: false, retryAfter: Math.max(1, Math.ceil((windowMs - (currentTime - active[0])) / 1000)) };
     }
     active.push(currentTime);
+    requests.delete(key);
     requests.set(key, active);
+    // Best effort: when more live keys than maxKeys arrive, forget the least recently active ones.
+    while (requests.size > maxKeys) requests.delete(requests.keys().next().value as string);
     return { allowed: true, retryAfter: 0 };
   };
+  return Object.defineProperty(check, "size", { get: () => requests.size }) as typeof check & { readonly size: number };
 }
 
 function sanitizeSchema(value: unknown, depth = 0): Record<string, unknown> | undefined {
@@ -211,10 +221,47 @@ async function readBody(request: ProxyRequest): Promise<{ value?: unknown; tooLa
   }
 }
 
+const firstHop = (value: HeaderValue): string | undefined =>
+  (Array.isArray(value) ? value[0] : value)?.split(",")[0]?.trim() || undefined;
+
+const lastHop = (value: HeaderValue): string | undefined => {
+  const hops = (Array.isArray(value) ? value.join(",") : value)?.split(",");
+  return hops?.[hops.length - 1]?.trim() || undefined;
+};
+
+// Clients that can rotate addresses inside one IPv6 /64 must not get a fresh bucket per address.
+function ipv6Prefix(address: string): string {
+  const [head, tail] = address.split("%")[0].toLowerCase().split("::");
+  const headGroups = head ? head.split(":") : [];
+  const tailGroups = tail ? tail.split(":") : [];
+  const padding = Array(Math.max(0, 8 - headGroups.length - tailGroups.length)).fill("0");
+  const groups = tail === undefined ? headGroups : [...headGroups, ...padding, ...tailGroups];
+  return groups.slice(0, 4).map((group) => parseInt(group, 16).toString(16)).join(":");
+}
+
+function rateLimitKey(address: string | undefined): string | undefined {
+  const ip = address?.replace(/^::ffff:/i, "");
+  if (!ip) return undefined;
+  const family = isIP(ip);
+  if (family === 4) return ip;
+  return family === 6 ? ipv6Prefix(ip) : undefined;
+}
+
+// x-vercel-forwarded-for is set by Vercel and survives a proxy placed in front of it; x-real-ip and
+// x-forwarded-for carry the same value on Vercel. The last x-forwarded-for hop is the one appended by the
+// nearest proxy, so a client-supplied leftmost value is ignored. Other hosts must sanitise these headers.
 function requestIp(request: ProxyRequest): string {
-  const forwarded = request.headers["x-forwarded-for"];
-  const firstHop = (Array.isArray(forwarded) ? forwarded[0] : forwarded)?.split(",")[0]?.trim();
-  return firstHop || request.socket?.remoteAddress || "unknown";
+  const candidates = [
+    firstHop(request.headers["x-vercel-forwarded-for"]),
+    firstHop(request.headers["x-real-ip"]),
+    lastHop(request.headers["x-forwarded-for"]),
+    request.socket?.remoteAddress,
+  ];
+  for (const candidate of candidates) {
+    const key = rateLimitKey(candidate);
+    if (key) return key;
+  }
+  return "unknown";
 }
 
 function statusFromError(error: any): number {
@@ -284,6 +331,13 @@ export function createGeminiHandler(
       return response.status(405).json({ error: { code: 405, status: "METHOD_NOT_ALLOWED", message: "Method not allowed." } });
     }
 
+    // Limit before reading the body so malformed or oversized requests cannot be replayed for free.
+    const limit = rateLimit(requestIp(request));
+    if (!limit.allowed) {
+      response.setHeader("Retry-After", String(limit.retryAfter));
+      return response.status(429).json({ error: { code: 429, status: "RATE_LIMITED", message: "Too many requests. Please try again shortly." } });
+    }
+
     const contentLength = Number(request.headers["content-length"]);
     if (Number.isFinite(contentLength) && contentLength > MAX_BODY_BYTES) {
       return response.status(413).json({ error: { code: 413, status: "PAYLOAD_TOO_LARGE", message: "Request body is too large." } });
@@ -308,12 +362,6 @@ export function createGeminiHandler(
     const apiKey = env.GEMINI_API_KEY;
     if (!apiKey) {
       return response.status(500).json({ error: { code: 500, status: "NOT_CONFIGURED", message: "AI is not configured on the server." } });
-    }
-
-    const limit = rateLimit(requestIp(request));
-    if (!limit.allowed) {
-      response.setHeader("Retry-After", String(limit.retryAfter));
-      return response.status(429).json({ error: { code: 429, status: "RATE_LIMITED", message: "Too many requests. Please try again shortly." } });
     }
 
     try {
