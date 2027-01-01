@@ -40,7 +40,11 @@ async function invoke(
 ) {
   const result = makeResponse();
   const handler = createGeminiHandler(generate, options);
-  await handler({ headers: {}, ...input } as ProxyRequest, result.response);
+  // Copy descriptors so tests can pass getters and symbol keys; default to a JSON content type.
+  const request = Object.defineProperties({}, Object.getOwnPropertyDescriptors(input)) as ProxyRequest;
+  request.headers = { ...input.headers };
+  if (!("content-type" in request.headers)) request.headers["content-type"] = "application/json";
+  await handler(request, result.response);
   return result;
 }
 
@@ -258,4 +262,117 @@ test("rate-limits before parsing so invalid requests are not free", async () => 
   const second = await invoke({ method: "POST", headers, body: validBody }, options);
   assert.equal(second.statusCode, 429);
   assert.equal(second.headers["retry-after"], "60");
+});
+
+for (const [name, body] of [
+  ["object (Vercel JSON)", validBody],
+  ["string (text body)", JSON.stringify(validBody)],
+  ["Buffer", Buffer.from(JSON.stringify(validBody))],
+  ["Uint8Array", new Uint8Array(Buffer.from(JSON.stringify(validBody)))],
+] as Array<[string, unknown]>) {
+  test(`accepts a ${name} request body`, async () => {
+    let received: any;
+    const result = await invoke({ method: "POST", body }, undefined, async (input) => {
+      received = input;
+      return { text: "ok" };
+    });
+    assert.equal(result.statusCode, 200);
+    assert.equal(received.model, "gemini-2.5-flash");
+    assert.deepEqual(received.contents, validBody.contents);
+  });
+}
+
+test("answers malformed bodies with 400 JSON errors that keep the CORS headers", async () => {
+  const origin = "https://study-nook-eight.vercel.app";
+  const lazyBody: Partial<ProxyRequest> = { method: "POST", headers: { origin } };
+  Object.defineProperty(lazyBody, "body", {
+    enumerable: true,
+    get() {
+      throw new Error("Invalid body");
+    },
+  });
+  const cases: Array<[string, Partial<ProxyRequest>]> = [
+    ["malformed string", { method: "POST", headers: { origin }, body: "{oops" }],
+    ["empty string", { method: "POST", headers: { origin }, body: "" }],
+    ["JSON null string", { method: "POST", headers: { origin }, body: "null" }],
+    ["top-level array", { method: "POST", headers: { origin }, body: [validBody] }],
+    ["number", { method: "POST", headers: { origin }, body: 42 }],
+    ["null", { method: "POST", headers: { origin }, body: null }],
+    ["Buffer that is not JSON", { method: "POST", headers: { origin }, body: Buffer.from("not json") }],
+    ["unserialisable object", { method: "POST", headers: { origin }, body: { n: 10n } }],
+    ["body getter that throws", lazyBody],
+  ];
+  for (const [label, input] of cases) {
+    const result = await invoke(input);
+    assert.equal(result.statusCode, 400, label);
+    assert.equal((result.body as any).error.status, "INVALID_REQUEST", label);
+    assert.equal(result.headers["access-control-allow-origin"], origin, label);
+  }
+});
+
+test("rejects oversized bodies of every shape with 413", async () => {
+  const big = "x".repeat(4 * 1024 * 1024 + 1);
+  for (const body of [big, Buffer.from(big), { model: "gemini-2.5-flash", padding: big }]) {
+    assert.equal((await invoke({ method: "POST", body })).statusCode, 413);
+  }
+});
+
+test("requires a JSON content type", async () => {
+  for (const contentType of [undefined, "", "text/plain", "application/x-www-form-urlencoded", "application/jsonx", "multipart/form-data; boundary=x"]) {
+    const result = await invoke({ method: "POST", headers: { "content-type": contentType }, body: validBody });
+    assert.equal(result.statusCode, 415, String(contentType));
+    assert.equal((result.body as any).error.status, "UNSUPPORTED_MEDIA_TYPE");
+  }
+  for (const contentType of ["application/json", "application/json; charset=utf-8", "Application/JSON"]) {
+    assert.equal((await invoke({ method: "POST", headers: { "content-type": contentType }, body: validBody })).statusCode, 200, contentType);
+  }
+});
+
+test("reads the raw stream when the platform did not parse the body", async () => {
+  const json = Buffer.from(JSON.stringify({ ...validBody, contents: [{ role: "user", parts: [{ text: "h\u00e9llo \u20ac" }] }] }));
+  const cut = json.indexOf(0xe2) + 1; // split inside the euro sign
+  let received: any;
+  const result = await invoke({
+    method: "POST",
+    async *[Symbol.asyncIterator]() {
+      yield json.subarray(0, cut);
+      yield json.subarray(cut, cut + 5);
+      yield json.subarray(cut + 5).toString("utf8");
+    },
+  }, undefined, async (input) => {
+    received = input;
+    return { text: "ok" };
+  });
+  assert.equal(result.statusCode, 200);
+  assert.equal(received.contents[0].parts[0].text, "h\u00e9llo \u20ac");
+});
+
+test("stops reading an oversized stream at the cap instead of buffering all of it", async () => {
+  let pulled = 0;
+  const chunk = Buffer.alloc(1024 * 1024, 0x20);
+  const result = await invoke({
+    method: "POST",
+    async *[Symbol.asyncIterator]() {
+      for (let i = 0; i < 100; i++) {
+        pulled++;
+        yield chunk;
+      }
+    },
+  });
+  assert.equal(result.statusCode, 413);
+  assert.ok(pulled <= 5, `pulled ${pulled} chunks`);
+});
+
+test("answers broken or missing streams with 400", async () => {
+  const broken = await invoke({
+    method: "POST",
+    async *[Symbol.asyncIterator]() {
+      yield "{\"model\":";
+      throw new Error("socket reset");
+    },
+  });
+  assert.equal(broken.statusCode, 400);
+  const invalid = await invoke({ method: "POST", async *[Symbol.asyncIterator]() { yield "{oops"; } });
+  assert.equal(invalid.statusCode, 400);
+  assert.equal((await invoke({ method: "POST" })).statusCode, 400);
 });

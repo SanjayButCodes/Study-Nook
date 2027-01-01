@@ -194,16 +194,36 @@ export function validateContents(value: unknown): Array<Record<string, unknown>>
   return contents;
 }
 
-async function readBody(request: ProxyRequest): Promise<{ value?: unknown; tooLarge?: boolean; invalid?: boolean }> {
-  if (request.body !== undefined) {
-    try {
-      const raw = typeof request.body === "string" ? request.body : JSON.stringify(request.body);
-      if (Buffer.byteLength(raw, "utf8") > MAX_BODY_BYTES) return { tooLarge: true };
-      return { value: typeof request.body === "string" ? JSON.parse(request.body) : request.body };
-    } catch {
-      return { invalid: true };
+type BodyResult = { value?: unknown; tooLarge?: boolean; invalid?: boolean };
+
+// Vercel hands over req.body as an object (JSON), string (text/plain) or Buffer (octet-stream).
+function readParsedBody(body: unknown): BodyResult {
+  try {
+    if (typeof body === "string" || body instanceof Uint8Array) {
+      const bytes = typeof body === "string" ? Buffer.byteLength(body, "utf8") : body.byteLength;
+      if (bytes > MAX_BODY_BYTES) return { tooLarge: true };
+      const text = typeof body === "string" ? body : Buffer.from(body.buffer, body.byteOffset, body.byteLength).toString("utf8");
+      return { value: JSON.parse(text) };
     }
+    if (isRecord(body)) {
+      if (Buffer.byteLength(JSON.stringify(body), "utf8") > MAX_BODY_BYTES) return { tooLarge: true };
+      return { value: body };
+    }
+  } catch {
+    // Malformed JSON or a value that cannot be serialised.
   }
+  return { invalid: true };
+}
+
+async function readBody(request: ProxyRequest): Promise<BodyResult> {
+  let body: unknown;
+  try {
+    // Vercel parses lazily, so merely reading req.body throws on malformed JSON.
+    body = request.body;
+  } catch {
+    return { invalid: true };
+  }
+  if (body !== undefined) return readParsedBody(body);
 
   if (!request[Symbol.asyncIterator]) return { invalid: true };
   const chunks: Buffer[] = [];
@@ -220,6 +240,9 @@ async function readBody(request: ProxyRequest): Promise<{ value?: unknown; tooLa
     return { invalid: true };
   }
 }
+
+const isJsonContentType = (value: HeaderValue): boolean =>
+  /^application\/json\s*(?:;|$)/i.test((Array.isArray(value) ? value[0] : value) ?? "");
 
 const firstHop = (value: HeaderValue): string | undefined =>
   (Array.isArray(value) ? value[0] : value)?.split(",")[0]?.trim() || undefined;
@@ -338,6 +361,9 @@ export function createGeminiHandler(
       return response.status(429).json({ error: { code: 429, status: "RATE_LIMITED", message: "Too many requests. Please try again shortly." } });
     }
 
+    if (!isJsonContentType(request.headers["content-type"])) {
+      return response.status(415).json({ error: { code: 415, status: "UNSUPPORTED_MEDIA_TYPE", message: "Content-Type must be application/json." } });
+    }
     const contentLength = Number(request.headers["content-length"]);
     if (Number.isFinite(contentLength) && contentLength > MAX_BODY_BYTES) {
       return response.status(413).json({ error: { code: 413, status: "PAYLOAD_TOO_LARGE", message: "Request body is too large." } });
