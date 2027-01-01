@@ -95,4 +95,4 @@ capacitor.config.ts  Capacitor app configuration
 
 ## Author
 
-[Sanjay Deep Gangishetty](https://github.com/SanjayButCodes)
+[Sanjay Deep G](https://github.com/SanjayButCodes)
