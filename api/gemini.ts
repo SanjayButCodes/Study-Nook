@@ -43,12 +43,24 @@ type Generate = (input: GenerateInput) => Promise<any>;
 const isRecord = (value: unknown): value is Record<string, any> =>
   typeof value === "object" && value !== null && !Array.isArray(value);
 
+// Tolerates a trailing slash, upper case and a default port in ALLOWED_ORIGINS; anything that is not a
+// plain scheme://host[:port] origin (for example "*") is ignored.
+function normalizeOrigin(value: string): string | undefined {
+  const origin = value
+    .trim()
+    .replace(/\/+$/, "")
+    .toLowerCase()
+    .replace(/^(https:\/\/[^/]+):443$/, "$1")
+    .replace(/^(http:\/\/[^/]+):80$/, "$1");
+  return /^[a-z][a-z0-9+.-]*:\/\/(?:[a-z0-9.-]+|\[[0-9a-f:.]+\])(?::\d{1,5})?$/.test(origin) ? origin : undefined;
+}
+
 export function isOriginAllowed(origin: string | undefined, env: Record<string, string | undefined> = process.env): boolean {
+  // A missing Origin is allowed on purpose: browsers always send one on POST requests, so this only lets
+  // non-browser clients through, and those can forge the header anyway. The check stops other websites from
+  // spending the quota via visitors' browsers; the rate limit and a Google Cloud quota cap bound everything else.
   if (!origin) return true;
-  const configuredOrigins = (env.ALLOWED_ORIGINS || "")
-    .split(",")
-    .map((item) => item.trim())
-    .filter(Boolean);
+  const configuredOrigins = (env.ALLOWED_ORIGINS || "").split(",").map(normalizeOrigin);
   return FIXED_ORIGINS.has(origin) || configuredOrigins.includes(origin);
 }
 
@@ -347,6 +359,7 @@ export function createGeminiHandler(
     if (request.method === "OPTIONS") {
       response.setHeader("Access-Control-Allow-Methods", "POST, OPTIONS");
       response.setHeader("Access-Control-Allow-Headers", "Content-Type");
+      response.setHeader("Access-Control-Max-Age", "600");
       return response.status(204).end();
     }
     if (request.method !== "POST") {

@@ -376,3 +376,76 @@ test("answers broken or missing streams with 400", async () => {
   assert.equal(invalid.statusCode, 400);
   assert.equal((await invoke({ method: "POST" })).statusCode, 400);
 });
+
+test("normalises ALLOWED_ORIGINS entries but matches request origins exactly", () => {
+  const env = {
+    ALLOWED_ORIGINS: " https://Preview.Example/ ,https://other.example:443, http://lan.example:80,*,https://*.example, not-a-url,capacitor://custom,http://192.168.1.5:3000,https://evil.example/path",
+  };
+  for (const origin of ["https://preview.example", "https://other.example", "http://lan.example", "capacitor://custom", "http://192.168.1.5:3000"]) {
+    assert.equal(isOriginAllowed(origin, env), true, origin);
+  }
+  for (const origin of ["https://Preview.Example", "https://preview.example/", "https://evil.example", "https://sub.example", "https://other.example:443", "null", "*"]) {
+    assert.equal(isOriginAllowed(origin, env), false, origin);
+  }
+});
+
+test("matches built-in origins exactly (no prefix, suffix, case or port tricks)", () => {
+  assert.equal(isOriginAllowed("https://study-nook-eight.vercel.app", {}), true);
+  for (const origin of [
+    "https://study-nook-eight.vercel.app/",
+    "https://study-nook-eight.vercel.app:443",
+    "HTTPS://STUDY-NOOK-EIGHT.VERCEL.APP",
+    "https://study-nook-eight.vercel.app.evil.example",
+    "https://evil.example/https://study-nook-eight.vercel.app",
+    "https://study-nook-eight.vercel.app@evil.example",
+    "http://localhost:3001",
+    "http://localhost:3000/",
+    "http://127.0.0.1:3000",
+    "null",
+    "__proto__",
+  ]) {
+    assert.equal(isOriginAllowed(origin, {}), false, origin);
+  }
+});
+
+test("a missing Origin header is allowed on purpose, for non-browser clients", async () => {
+  assert.equal(isOriginAllowed(undefined, {}), true);
+  const result = await invoke({ method: "POST", body: validBody });
+  assert.equal(result.statusCode, 200);
+  assert.equal(result.headers["access-control-allow-origin"], undefined);
+  assert.equal((await invoke({ method: "POST", headers: { origin: "null" }, body: validBody })).statusCode, 403);
+});
+
+test("preflight advertises only what the client needs and caches for ten minutes", async () => {
+  const result = await invoke({
+    method: "OPTIONS",
+    headers: { origin: "https://localhost", "access-control-request-method": "POST", "access-control-request-headers": "content-type" },
+  });
+  assert.equal(result.statusCode, 204);
+  assert.equal(result.headers["access-control-allow-origin"], "https://localhost");
+  assert.equal(result.headers["access-control-allow-methods"], "POST, OPTIONS");
+  assert.equal(result.headers["access-control-allow-headers"], "Content-Type");
+  assert.equal(result.headers["access-control-max-age"], "600");
+  assert.equal(result.headers["access-control-allow-credentials"], undefined);
+  assert.equal(result.headers.vary, "Origin");
+
+  const denied = await invoke({ method: "OPTIONS", headers: { origin: "https://evil.example" } });
+  assert.equal(denied.statusCode, 403);
+  assert.equal(denied.headers["access-control-allow-origin"], undefined);
+  assert.equal(denied.headers["access-control-max-age"], undefined);
+});
+
+test("every response is uncacheable and nosniff", async () => {
+  for (const input of [
+    { method: "GET" },
+    { method: "OPTIONS", headers: { origin: "http://localhost:3000" } },
+    { method: "POST", headers: { origin: "https://evil.example" }, body: validBody },
+    { method: "POST", body: {} },
+    { method: "POST", body: validBody },
+  ]) {
+    const result = await invoke(input);
+    assert.equal(result.headers["cache-control"], "no-store", input.method);
+    assert.equal(result.headers["x-content-type-options"], "nosniff", input.method);
+    assert.equal(result.headers.vary, "Origin", input.method);
+  }
+});
