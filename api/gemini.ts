@@ -1,0 +1,336 @@
+import { GoogleGenAI } from "@google/genai";
+
+const MAX_BODY_BYTES = 4 * 1024 * 1024;
+const MAX_CONTENT_BYTES = 3 * 1024 * 1024;
+const MAX_CONFIG_BYTES = 64 * 1024;
+const ALLOWED_MODELS = new Set(["gemini-2.5-flash", "gemini-2.5-flash-tts"]);
+const FIXED_ORIGINS = new Set([
+  "https://study-nook-eight.vercel.app",
+  "http://localhost:3000",
+  "http://localhost:3456",
+  "https://localhost",
+  "http://localhost",
+  "capacitor://localhost",
+]);
+
+type HeaderValue = string | string[] | undefined;
+
+export interface ProxyRequest {
+  method?: string;
+  headers: Record<string, HeaderValue>;
+  socket?: { remoteAddress?: string };
+  body?: unknown;
+  [Symbol.asyncIterator]?: () => AsyncIterator<Uint8Array | string>;
+}
+
+export interface ProxyResponse {
+  status(code: number): ProxyResponse;
+  setHeader(name: string, value: string): void;
+  json(body: unknown): void;
+  end(): void;
+}
+
+interface GenerateInput {
+  apiKey: string;
+  model: string;
+  contents: Array<Record<string, unknown>>;
+  config: Record<string, unknown>;
+}
+
+type Generate = (input: GenerateInput) => Promise<any>;
+
+const isRecord = (value: unknown): value is Record<string, any> =>
+  typeof value === "object" && value !== null && !Array.isArray(value);
+
+export function isOriginAllowed(origin: string | undefined, env: Record<string, string | undefined> = process.env): boolean {
+  if (!origin) return true;
+  const configuredOrigins = (env.ALLOWED_ORIGINS || "")
+    .split(",")
+    .map((item) => item.trim())
+    .filter(Boolean);
+  return FIXED_ORIGINS.has(origin) || configuredOrigins.includes(origin);
+}
+
+export function createRateLimiter(limit = 20, windowMs = 60_000, now = () => Date.now()) {
+  const requests = new Map<string, number[]>();
+
+  return (key: string): { allowed: boolean; retryAfter: number } => {
+    const currentTime = now();
+    const active = (requests.get(key) || []).filter((timestamp) => currentTime - timestamp < windowMs);
+    if (active.length >= limit) {
+      requests.set(key, active);
+      return { allowed: false, retryAfter: Math.max(1, Math.ceil((windowMs - (currentTime - active[0])) / 1000)) };
+    }
+    active.push(currentTime);
+    requests.set(key, active);
+    return { allowed: true, retryAfter: 0 };
+  };
+}
+
+function sanitizeSchema(value: unknown, depth = 0): Record<string, unknown> | undefined {
+  if (!isRecord(value) || depth > 10) return undefined;
+  const output: Record<string, unknown> = {};
+  const allowedTypes = new Set(["OBJECT", "ARRAY", "STRING", "NUMBER", "INTEGER", "BOOLEAN"]);
+  if (typeof value.type === "string" && allowedTypes.has(value.type)) output.type = value.type;
+  if (typeof value.format === "string") output.format = value.format.slice(0, 100);
+  if (typeof value.description === "string") output.description = value.description.slice(0, 2000);
+  if (typeof value.nullable === "boolean") output.nullable = value.nullable;
+  if (Array.isArray(value.enum)) {
+    output.enum = value.enum.slice(0, 100).filter((item: unknown) =>
+      typeof item === "string" || typeof item === "number" || typeof item === "boolean",
+    );
+  }
+  if (isRecord(value.properties)) {
+    const properties: Record<string, unknown> = {};
+    for (const [name, schema] of Object.entries(value.properties).slice(0, 100)) {
+      const sanitized = sanitizeSchema(schema, depth + 1);
+      if (sanitized) properties[name.slice(0, 128)] = sanitized;
+    }
+    output.properties = properties;
+  }
+  if (Array.isArray(value.required)) {
+    output.required = value.required.filter((item: unknown): item is string => typeof item === "string").slice(0, 100);
+  }
+  if (value.items !== undefined) {
+    const items = sanitizeSchema(value.items, depth + 1);
+    if (items) output.items = items;
+  }
+  for (const key of ["minItems", "maxItems", "minLength", "maxLength", "minimum", "maximum"]) {
+    if (typeof value[key] === "number" && Number.isFinite(value[key])) output[key] = value[key];
+  }
+  return output;
+}
+
+export function sanitizeConfig(value: unknown): Record<string, unknown> {
+  if (!isRecord(value)) return {};
+  const output: Record<string, unknown> = {};
+  if (typeof value.systemInstruction === "string") {
+    output.systemInstruction = value.systemInstruction.slice(0, 20_000);
+  }
+
+  if (Array.isArray(value.tools)) {
+    const tools: Array<{ functionDeclarations: Array<Record<string, unknown>> }> = [];
+    let declarationCount = 0;
+    for (const tool of value.tools.slice(0, 8)) {
+      if (!isRecord(tool) || !Array.isArray(tool.functionDeclarations)) continue;
+      const functionDeclarations: Array<Record<string, unknown>> = [];
+      for (const declaration of tool.functionDeclarations) {
+        if (declarationCount >= 32 || !isRecord(declaration)) break;
+        if (typeof declaration.name !== "string" || !/^[A-Za-z][A-Za-z0-9_]{0,63}$/.test(declaration.name)) continue;
+        const sanitized: Record<string, unknown> = { name: declaration.name };
+        if (typeof declaration.description === "string") sanitized.description = declaration.description.slice(0, 2000);
+        if (declaration.parameters !== undefined) {
+          const parameters = sanitizeSchema(declaration.parameters);
+          if (parameters) sanitized.parameters = parameters;
+        }
+        if (Buffer.byteLength(JSON.stringify(sanitized), "utf8") > 8_192) continue;
+        functionDeclarations.push(sanitized);
+        declarationCount++;
+      }
+      if (functionDeclarations.length) tools.push({ functionDeclarations });
+    }
+    if (tools.length) output.tools = tools;
+  }
+
+  if (isRecord(value.toolConfig) && isRecord(value.toolConfig.functionCallingConfig)) {
+    const mode = value.toolConfig.functionCallingConfig.mode;
+    if (mode === "AUTO" || mode === "ANY" || mode === "NONE") {
+      output.toolConfig = { functionCallingConfig: { mode } };
+    }
+  }
+
+  if (Array.isArray(value.responseModalities)) {
+    const modalities = [...new Set(value.responseModalities.filter((item: unknown) => item === "AUDIO" || item === "TEXT") as string[])];
+    if (modalities.length) output.responseModalities = modalities;
+  }
+
+  const voiceName = value.speechConfig?.voiceConfig?.prebuiltVoiceConfig?.voiceName;
+  if (typeof voiceName === "string" && voiceName.length <= 100) {
+    output.speechConfig = { voiceConfig: { prebuiltVoiceConfig: { voiceName } } };
+  }
+
+  if (Buffer.byteLength(JSON.stringify(output), "utf8") > MAX_CONFIG_BYTES) {
+    delete output.tools;
+  }
+  return output;
+}
+
+export function validateContents(value: unknown): Array<Record<string, unknown>> | null {
+  if (!Array.isArray(value) || value.length === 0 || value.length > 60) return null;
+  const contents: Array<Record<string, unknown>> = [];
+
+  for (const item of value) {
+    if (!isRecord(item)) return null;
+    if (item.role !== undefined && item.role !== "user" && item.role !== "model") return null;
+    if (!Array.isArray(item.parts) || item.parts.length === 0 || item.parts.length > 60) return null;
+    const parts: Array<Record<string, unknown>> = [];
+    for (const part of item.parts) {
+      if (!isRecord(part)) return null;
+      if (typeof part.text === "string") {
+        parts.push({ text: part.text });
+      } else if (isRecord(part.inlineData)) {
+        const { mimeType, data } = part.inlineData;
+        if (typeof mimeType !== "string" || !/^(image|audio)\/[a-z0-9.+-]+$/i.test(mimeType)) return null;
+        if (typeof data !== "string" || data.length === 0 || data.length > MAX_CONTENT_BYTES || !/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(data)) return null;
+        parts.push({ inlineData: { mimeType, data } });
+      } else {
+        return null;
+      }
+    }
+    contents.push({ ...(item.role ? { role: item.role } : {}), parts });
+  }
+
+  if (Buffer.byteLength(JSON.stringify(contents), "utf8") > MAX_CONTENT_BYTES) return null;
+  return contents;
+}
+
+async function readBody(request: ProxyRequest): Promise<{ value?: unknown; tooLarge?: boolean; invalid?: boolean }> {
+  if (request.body !== undefined) {
+    try {
+      const raw = typeof request.body === "string" ? request.body : JSON.stringify(request.body);
+      if (Buffer.byteLength(raw, "utf8") > MAX_BODY_BYTES) return { tooLarge: true };
+      return { value: typeof request.body === "string" ? JSON.parse(request.body) : request.body };
+    } catch {
+      return { invalid: true };
+    }
+  }
+
+  if (!request[Symbol.asyncIterator]) return { invalid: true };
+  const chunks: Buffer[] = [];
+  let size = 0;
+  try {
+    for await (const chunk of request as AsyncIterable<Uint8Array | string>) {
+      const buffer = typeof chunk === "string" ? Buffer.from(chunk) : Buffer.from(chunk);
+      size += buffer.length;
+      if (size > MAX_BODY_BYTES) return { tooLarge: true };
+      chunks.push(buffer);
+    }
+    return { value: JSON.parse(Buffer.concat(chunks).toString("utf8")) };
+  } catch {
+    return { invalid: true };
+  }
+}
+
+function requestIp(request: ProxyRequest): string {
+  const forwarded = request.headers["x-forwarded-for"];
+  const firstHop = (Array.isArray(forwarded) ? forwarded[0] : forwarded)?.split(",")[0]?.trim();
+  return firstHop || request.socket?.remoteAddress || "unknown";
+}
+
+function statusFromError(error: any): number {
+  const status = Number(error?.status ?? error?.error?.code ?? error?.code);
+  return Number.isInteger(status) && status >= 400 && status <= 599 ? status : 502;
+}
+
+function upstreamError(error: any, apiKey: string, status: number) {
+  let candidate = error?.error?.message || error?.message || "The AI service could not complete the request.";
+  let statusName = error?.error?.status || error?.statusText || "UPSTREAM_ERROR";
+  let suppliedCode = Number(error?.error?.code);
+  if (typeof candidate === "string") {
+    try {
+      const parsed = JSON.parse(candidate);
+      if (isRecord(parsed?.error)) {
+        candidate = parsed.error.message || candidate;
+        statusName = parsed.error.status || statusName;
+        suppliedCode = Number(parsed.error.code ?? suppliedCode);
+      }
+    } catch {
+    }
+  }
+  const message = String(candidate).split(apiKey).join("[redacted]").slice(0, 2000);
+  statusName = String(statusName).split(apiKey).join("[redacted]");
+  return {
+    code: Number.isInteger(suppliedCode) ? suppliedCode : status,
+    status: statusName,
+    message,
+  };
+}
+
+async function generateWithGoogleGenAI(input: GenerateInput) {
+  const ai = new GoogleGenAI({ apiKey: input.apiKey });
+  return ai.models.generateContent({ model: input.model, contents: input.contents as any, config: input.config as any });
+}
+
+export function createGeminiHandler(
+  generate: Generate = generateWithGoogleGenAI,
+  dependencies: {
+    env?: Record<string, string | undefined>;
+    rateLimit?: (key: string) => { allowed: boolean; retryAfter: number };
+    logStatus?: (status: number) => void;
+  } = {},
+) {
+  const env = dependencies.env || process.env;
+  const rateLimit = dependencies.rateLimit || createRateLimiter();
+  const logStatus = dependencies.logStatus || ((status: number) => console.warn("Gemini upstream status", status));
+
+  return async (request: ProxyRequest, response: ProxyResponse) => {
+    const origin = Array.isArray(request.headers.origin) ? request.headers.origin[0] : request.headers.origin;
+    response.setHeader("Cache-Control", "no-store");
+    response.setHeader("X-Content-Type-Options", "nosniff");
+    response.setHeader("Vary", "Origin");
+
+    if (!isOriginAllowed(origin, env)) {
+      return response.status(403).json({ error: { code: 403, status: "FORBIDDEN", message: "Origin is not allowed." } });
+    }
+    if (origin) response.setHeader("Access-Control-Allow-Origin", origin);
+
+    if (request.method === "OPTIONS") {
+      response.setHeader("Access-Control-Allow-Methods", "POST, OPTIONS");
+      response.setHeader("Access-Control-Allow-Headers", "Content-Type");
+      return response.status(204).end();
+    }
+    if (request.method !== "POST") {
+      response.setHeader("Allow", "POST, OPTIONS");
+      return response.status(405).json({ error: { code: 405, status: "METHOD_NOT_ALLOWED", message: "Method not allowed." } });
+    }
+
+    const contentLength = Number(request.headers["content-length"]);
+    if (Number.isFinite(contentLength) && contentLength > MAX_BODY_BYTES) {
+      return response.status(413).json({ error: { code: 413, status: "PAYLOAD_TOO_LARGE", message: "Request body is too large." } });
+    }
+    const parsed = await readBody(request);
+    if (parsed.tooLarge) {
+      return response.status(413).json({ error: { code: 413, status: "PAYLOAD_TOO_LARGE", message: "Request body is too large." } });
+    }
+    if (parsed.invalid || !isRecord(parsed.value)) {
+      return response.status(400).json({ error: { code: 400, status: "INVALID_REQUEST", message: "Request body must be valid JSON." } });
+    }
+
+    const { model } = parsed.value;
+    if (typeof model !== "string" || !ALLOWED_MODELS.has(model)) {
+      return response.status(400).json({ error: { code: 400, status: "INVALID_MODEL", message: "Requested model is not allowed." } });
+    }
+    const contents = validateContents(parsed.value.contents);
+    if (!contents) {
+      return response.status(400).json({ error: { code: 400, status: "INVALID_CONTENTS", message: "Request contents are invalid or too large." } });
+    }
+
+    const apiKey = env.GEMINI_API_KEY;
+    if (!apiKey) {
+      return response.status(500).json({ error: { code: 500, status: "NOT_CONFIGURED", message: "AI is not configured on the server." } });
+    }
+
+    const limit = rateLimit(requestIp(request));
+    if (!limit.allowed) {
+      response.setHeader("Retry-After", String(limit.retryAfter));
+      return response.status(429).json({ error: { code: 429, status: "RATE_LIMITED", message: "Too many requests. Please try again shortly." } });
+    }
+
+    try {
+      const result = await generate({ apiKey, model, contents, config: sanitizeConfig(parsed.value.config) });
+      const responseParts = result.candidates?.[0]?.content?.parts;
+      return response.status(200).json({
+        text: result.text ?? null,
+        functionCalls: result.functionCalls ?? null,
+        audioBase64: responseParts?.[0]?.inlineData?.data ?? null,
+      });
+    } catch (error) {
+      const status = statusFromError(error);
+      logStatus(status);
+      return response.status(status).json({ error: upstreamError(error, apiKey, status) });
+    }
+  };
+}
+
+const handler = createGeminiHandler();
+export default handler;
