@@ -42,11 +42,17 @@ cp .env.example .env
 npm run dev
 ```
 
-Vite serves the app at `http://localhost:3000`. Set `GEMINI_API_KEY` in `.env` to enable NOVA locally; Vite's development-only API middleware reads it on the server. The `VITE_FIREBASE_*` variables in the template can override the Firebase web-app configuration in `firebase-applet-config.json`; guest mode works without signing in, while cloud sync and friend features require Google sign-in and a configured Firebase project. `APP_URL` is an AI Studio hosting value and is not needed for local Vite development.
+Vite serves the app at `http://localhost:3000`. Set `GEMINI_API_KEY` in `.env` to enable NOVA locally; Vite's development-only API middleware reads `.env` on the server (`.env` is git-ignored; never put the key in `.env.example`). The `VITE_FIREBASE_*` variables in the template can override the Firebase web-app configuration in `firebase-applet-config.json`; guest mode works without signing in, while cloud sync and friend features require Google sign-in and a configured Firebase project. `APP_URL` is an AI Studio hosting value and is not needed for local Vite development.
+
+`npm test` runs the unit tests for the Gemini proxy, the client and the dev middleware.
 
 ## How NOVA talks to Gemini
 
-The browser sends NOVA requests to `/api/gemini`. On Vercel this is a serverless function that calls Gemini with the server-only `GEMINI_API_KEY`; local `npm run dev` mounts the same handler in Vite. For Vercel, set `GEMINI_API_KEY` in Project Settings > Environment Variables for both Production and Preview, then redeploy. To allow a specific preview site to call the API, add its exact origin to the optional comma-separated `ALLOWED_ORIGINS` variable; preview origins are not allowed automatically.
+The browser sends NOVA requests to `/api/gemini`. On Vercel this is a serverless function ([`api/gemini.ts`](api/gemini.ts)) that calls Gemini with the server-only `GEMINI_API_KEY`; local `npm run dev` mounts the same handler in Vite.
+
+- **Vercel:** set `GEMINI_API_KEY` in Project Settings > Environment Variables for both Production and Preview, then redeploy.
+- **Allowed origins:** the production site, `http://localhost` (also on ports 3000 and 3456), `https://localhost` and `capacitor://localhost` (the Android app's WebView). To allow another site, such as a Vercel preview, add its exact origin to the optional comma-separated `ALLOWED_ORIGINS` variable (a trailing slash is ignored); preview origins are not allowed automatically.
+- **Android:** the WebView has no `/api` of its own, so build with `VITE_API_BASE_URL` set to the deployed site (see below).
 
 To create a production build:
 
@@ -56,10 +62,11 @@ npm run build
 
 ## Security notes
 
-- The Gemini key stays on the server and is never sent to the browser.
-- The API restricts models, request configuration, content types, and request sizes.
-- An in-memory per-IP rate limit is best effort; Vercel serverless instances do not share this state.
-- Set a quota cap in Google Cloud to limit potential usage.
+- The Gemini key stays on the server: it is never sent to the browser or logged, and it is scrubbed from upstream error text before that text is returned.
+- Only `gemini-2.5-flash` and `gemini-2.5-flash-tts` are accepted. Of the request configuration, only a system instruction (up to 20,000 characters), function declarations, the function-calling mode, audio output and a voice name are forwarded.
+- Limits: 4 MiB per request body (Vercel itself rejects bodies over 4.5 MB, so very large photos cannot be sent), 256 KiB of text, 60 messages, and a 55 second upstream timeout.
+- The origin check only stops other websites from spending the quota through their visitors' browsers. Scripts can omit or forge the `Origin` header, so the rate limit and a Google Cloud quota cap are the real cost controls.
+- The rate limit (20 requests per minute per client IP, IPv6 clients per /64) is in memory and best effort; Vercel instances do not share it. Set a quota cap in Google Cloud.
 
 ## Android (Capacitor)
 
@@ -75,8 +82,10 @@ npx cap open android
 
 ```text
 src/                 App, Firebase setup, tracker data, and services
-  services/          Gemini integration
+  services/          Gemini client (calls /api/gemini)
   lib/               Shared utilities
+api/                 Vercel serverless function that proxies Gemini
+tests/               Unit tests (npm test)
 public/              Web assets
 android/             Capacitor Android project
 docs/screenshots/    README screenshots
