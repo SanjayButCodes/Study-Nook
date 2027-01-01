@@ -42,7 +42,11 @@ cp .env.example .env
 npm run dev
 ```
 
-Vite serves the app at `http://localhost:3000`. Set `GEMINI_API_KEY` in `.env` to enable NOVA. The `VITE_FIREBASE_*` variables in the template can override the Firebase web-app configuration in `firebase-applet-config.json`; guest mode works without signing in, while cloud sync and friend features require Google sign-in and a configured Firebase project. `APP_URL` is an AI Studio hosting value and is not needed for local Vite development.
+Vite serves the app at `http://localhost:3000`. Set `GEMINI_API_KEY` in `.env` to enable NOVA locally; Vite's development-only API middleware reads it on the server. The `VITE_FIREBASE_*` variables in the template can override the Firebase web-app configuration in `firebase-applet-config.json`; guest mode works without signing in, while cloud sync and friend features require Google sign-in and a configured Firebase project. `APP_URL` is an AI Studio hosting value and is not needed for local Vite development.
+
+## How NOVA talks to Gemini
+
+The browser sends NOVA requests to `/api/gemini`. On Vercel this is a serverless function that calls Gemini with the server-only `GEMINI_API_KEY`; local `npm run dev` mounts the same handler in Vite. For Vercel, set `GEMINI_API_KEY` in Project Settings > Environment Variables for both Production and Preview, then redeploy. To allow a specific preview site to call the API, add its exact origin to the optional comma-separated `ALLOWED_ORIGINS` variable; preview origins are not allowed automatically.
 
 To create a production build:
 
@@ -50,14 +54,19 @@ To create a production build:
 npm run build
 ```
 
-The current Vite configuration injects the Gemini key into the browser bundle. Use an appropriately restricted API key and do not commit private credentials.
+## Security notes
+
+- The Gemini key stays on the server and is never sent to the browser.
+- The API restricts models, request configuration, content types, and request sizes.
+- An in-memory per-IP rate limit is best effort; Vercel serverless instances do not share this state.
+- Set a quota cap in Google Cloud to limit potential usage.
 
 ## Android (Capacitor)
 
-Build the web app, sync it into the existing Android project, then open that project in Android Studio:
+Build the web app against the deployed API, sync it into the existing Android project, then open that project in Android Studio:
 
 ```bash
-npm run build
+VITE_API_BASE_URL=https://study-nook-eight.vercel.app npm run build
 npx cap sync android
 npx cap open android
 ```
