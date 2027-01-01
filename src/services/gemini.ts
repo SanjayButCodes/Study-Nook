@@ -1,4 +1,38 @@
-import { GoogleGenAI, Type, FunctionDeclaration, Modality, FunctionCallingConfigMode } from "@google/genai";
+import type { FunctionDeclaration, Type as GenaiType } from "@google/genai";
+
+const Type = {
+  ARRAY: "ARRAY" as unknown as GenaiType,
+  BOOLEAN: "BOOLEAN" as unknown as GenaiType,
+  NUMBER: "NUMBER" as unknown as GenaiType,
+  OBJECT: "OBJECT" as unknown as GenaiType,
+  STRING: "STRING" as unknown as GenaiType,
+} as const;
+const Modality = { AUDIO: "AUDIO" } as const;
+const FunctionCallingConfigMode = { AUTO: "AUTO" } as const;
+
+const API_BASE = (import.meta.env.VITE_API_BASE_URL ?? '').replace(/\/$/, '');
+
+async function requestGemini(body: Record<string, unknown>) {
+  const response = await fetch(`${API_BASE}/api/gemini`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  });
+  const payload = await response.json().catch(() => null);
+  if (!response.ok) {
+    const upstreamError = payload?.error;
+    const error = new Error(upstreamError?.message || `Gemini request failed (${response.status})`);
+    Object.assign(error, {
+      status: response.status,
+      error: {
+        code: upstreamError?.code ?? response.status,
+        status: upstreamError?.status,
+      },
+    });
+    throw error;
+  }
+  return payload;
+}
 
 const updateChapterStatus: FunctionDeclaration = {
   name: "updateChapterStatus",
@@ -113,12 +147,6 @@ const updateGroupColumns: FunctionDeclaration = {
 };
 
 export async function callGemini(prompt: string, imageBase64?: string, imageMimeType?: string, context?: any, history: { role: "user" | "model"; parts: { text: string }[] }[] = [], model: string = "gemini-2.5-flash", userName?: string) {
-  const apiKey = process.env.API_KEY || process.env.GEMINI_API_KEY;
-  if (!apiKey) {
-    console.warn("API Key is not set. AI features will not work.");
-    return { text: "System error: API Key is missing from the environment." };
-  }
-  const ai = new GoogleGenAI({ apiKey });
   const parts: any[] = [{ text: prompt }];
   
   if (imageBase64 && imageMimeType) {
@@ -141,7 +169,7 @@ Current Tracker Context: ${JSON.stringify(context || "No context provided")}`;
 
   try {
     const contents = [...history, { role: "user", parts }];
-    const response = await ai.models.generateContent({
+    const response = await requestGemini({
       model: model,
       contents,
       config: {
@@ -168,22 +196,18 @@ Current Tracker Context: ${JSON.stringify(context || "No context provided")}`;
       error?.error?.status === "RESOURCE_EXHAUSTED";
 
     if (isQuotaError) {
-      console.warn("Gemini API Quota Exceeded:", JSON.stringify(error));
+      console.warn("Gemini API Quota Exceeded:", error?.status || error?.error?.code);
       return { text: "I'm currently receiving too many requests (API Quota Exceeded). Please wait a minute and try again! 🌿" };
     }
     
-    console.error("Gemini API Error:", JSON.stringify(error));
+    console.error("Gemini API Error:", error?.status);
     return { text: "Failed to reach AI tutor. Please try again later." };
   }
 }
 
 export async function callGeminiTTS(text: string) {
-  const apiKey = process.env.API_KEY || process.env.GEMINI_API_KEY;
-  if (!apiKey) return null;
-  const ai = new GoogleGenAI({ apiKey });
-  
   try {
-    const response = await ai.models.generateContent({
+    const response = await requestGemini({
       model: "gemini-2.5-flash-tts",
       contents: [{ parts: [{ text }] }],
       config: {
@@ -196,7 +220,7 @@ export async function callGeminiTTS(text: string) {
       },
     });
 
-    const base64Audio = response.candidates?.[0]?.content?.parts?.[0]?.inlineData?.data;
+    const base64Audio = response.audioBase64;
     return base64Audio || null;
   } catch (error: any) {
     const isQuotaError = 
@@ -207,9 +231,9 @@ export async function callGeminiTTS(text: string) {
       error?.error?.status === "RESOURCE_EXHAUSTED";
 
     if (isQuotaError) {
-      console.warn("TTS Quota exceeded:", JSON.stringify(error));
+      console.warn("TTS Quota exceeded:", error?.status || error?.error?.code);
     } else {
-      console.error("TTS Error:", JSON.stringify(error));
+      console.error("TTS Error:", error?.status);
     }
   }
   return null;
