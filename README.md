@@ -77,4 +77,4 @@ capacitor.config.ts  Capacitor app configuration
 
 ## Author
 
-[Sanjay Deep Gangishetty](https://github.com/SanjayButCodes)
+[Sanjay](https://github.com/SanjayButCodes)
